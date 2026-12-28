@@ -208,6 +208,24 @@ describe('DownloadEngine restart', () => {
     expect(fs.existsSync(h.partPath)).toBe(true);
   });
 
+  it.each([
+    ['forgets past restarts once new bytes arrive', 800, 0],
+    ['keeps counting restarts while nothing new arrives', content.length, 3],
+  ])('%s', async (_label, partialBytes, expected) => {
+    const h = buildHarness(content);
+    fs.writeFileSync(h.partPath, content.subarray(0, partialBytes));
+    const persisted = persistedDownloading(h.filePath, { size: content.length });
+    persisted.restartAttempts = 2;
+
+    h.stateStore.load.mockResolvedValue([persisted]);
+    await h.engine.onApplicationBootstrap();
+    await h.settled;
+
+    const [snapshot] = h.stateStore.setSource.mock.calls[0];
+    expect(snapshot()[0].restartAttempts).toBe(expected);
+    expect(fs.readFileSync(h.filePath).equals(content)).toBe(true);
+  });
+
   it('marks a download failed after too many restarts and removes its files', async () => {
     const h = buildHarness(content);
     fs.writeFileSync(h.partPath, 'abc');

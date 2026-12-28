@@ -39,7 +39,7 @@ Binary frames use a type-prefix byte. See [§ Upload binary](#upload-binary-fram
 | Scope | Role | Subscribable | Client uplink |
 |---|---|---|---|
 | *(global)* | Transport | — | `subscribe`, `unsubscribe` |
-| `download` | Download lifecycle | yes | `register`, `cancel`, `suspend`, `resume`, `remove`, `clear`, `update` |
+| `download` | Download lifecycle | yes | `register`, `cancel`, `suspend`, `resume`, `remove`, `clear`, `update`, `prioritize` |
 | `settings` | Server capabilities | yes (snapshot only) | — |
 | `upload` | Binary data-plane for `fetchr-push://…` URLs | no (unicast) | `error` (+ binary chunks) |
 
@@ -98,6 +98,18 @@ Special form for push uploads: `url: "fetchr-push://<uuid>"`, `metadata.fileName
 
 Stops an in-flight download, deletes the partial file, broadcasts `download::canceled`.
 
+### Uplink — `prioritize`
+
+```json
+{ "topic": "download::prioritize", "payload": { "id": "<downloadId>", "priority": true } }
+```
+
+Sets or clears the user priority of an unfinished item, effective immediately (see *Queue order*). Broadcasts `download::updated` with `priority`; the `ack` carries the `DownloadingInfos`, or an error when the item is unknown or finished.
+
+#### Queue order
+
+When a slot frees up, the next item is a priority one if any, then the one with the fewest bytes left (unknown sizes last, registration order on a tie). Running downloads are never swapped by size. A waiting priority item takes the slot of the running non-priority download with the most bytes left, which goes back to Suspended with its partial file; it waits when every slot is held by priority items, extractions or `fetchr-push` uploads (which cannot resume). At startup, slots stay free until every restored link is resolved (15 s at most), so this order applies after a restart too.
+
 ### Uplink — `suspend` / `resume`
 
 ```json
@@ -145,7 +157,7 @@ Every event below carries the item's `metadata` (absent when none was set), so a
 | `download::failed` | `{ id, fileName, error, source, metadata }` | Status → Failed |
 | `download::canceled` | `{ id, metadata }` | User `cancel` verb succeeded |
 | `download::removed` | `{ id, metadata }` | User `remove`/`clear` succeeded |
-| `download::updated` | `{ id, metadata }` | User `update` verb succeeded |
+| `download::updated` | `{ id, metadata, priority? }` | User `update` or `prioritize` verb succeeded; `priority` is only sent by the latter |
 
 ### Downlink snapshot
 
@@ -288,4 +300,4 @@ Whenever a stream is (re)opened and a partial exists, the engine:
 2. requires a `206` starting exactly there — a `200` (host ignored the range, or the file changed) restarts from 0;
 3. compares the bytes received with the local tail before appending anything. A mismatch (a corrupted tail, another file) discards the partial and restarts from 0.
 
-The same check runs on a leftover complete file, on a paused item resumed by the user, and on every non-terminal item found in the state file at startup (up to 3 restarts; paused items do not count). A download that ends short of its announced size is marked Failed and keeps its `.part` so re-registering the URL resumes it. `DownloadingInfos` exposes `etag`, `checksum` (when the host advertises one) and `paused`.
+The same check runs on a leftover complete file, on a paused item resumed by the user, and on every non-terminal item found in the state file at startup (up to 3 restarts in a row without receiving new bytes; paused items do not count). A download that ends short of its announced size is marked Failed and keeps its `.part` so re-registering the URL resumes it. `DownloadingInfos` exposes `etag`, `checksum` (when the host advertises one) and `paused`.

@@ -28,6 +28,8 @@ export type OpenedStream = {
 
 export interface ResolvedSource {
   readonly infos: FileInfo;
+  /** `false` when an interrupted stream cannot be opened again: the scheduler then never preempts it. */
+  readonly resumable?: boolean;
   open(options: OpenOptions): Promise<OpenedStream>;
   close?(): Promise<void>;
 }
