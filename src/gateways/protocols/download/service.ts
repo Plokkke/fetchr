@@ -8,6 +8,7 @@ import { WsRequestContext } from '@/services/request-context';
 import { UploadService } from '../upload/service';
 
 import {
+  DOWNLOAD_BROADCAST_TOPICS,
   DownloadClientEvent,
   DownloadClientTopic,
   DownloadServerTopic,
@@ -87,13 +88,16 @@ export class DownloadGateway extends Gateway<DownloadClientEvent> implements OnM
   set transport(transport: Transport) {
     super.transport = transport;
 
-    this.events.on(DownloadServerTopic.Registered, (p) => this.transport.broadcast(DownloadServerTopic.Registered, p));
-    this.events.on(DownloadServerTopic.Suspended, (p) => this.transport.broadcast(DownloadServerTopic.Suspended, p));
-    this.events.on(DownloadServerTopic.Completed, (p) => this.transport.broadcast(DownloadServerTopic.Completed, p));
-    this.events.on(DownloadServerTopic.Failed, (p) => this.transport.broadcast(DownloadServerTopic.Failed, p));
-    this.events.on(DownloadServerTopic.Canceled, (p) => this.transport.broadcast(DownloadServerTopic.Canceled, p));
-    this.events.on(DownloadServerTopic.Removed, (p) => this.transport.broadcast(DownloadServerTopic.Removed, p));
-    this.events.on(DownloadServerTopic.Updated, (p) => this.transport.broadcast(DownloadServerTopic.Updated, p));
+    for (const topic of DOWNLOAD_BROADCAST_TOPICS) {
+      if (topic === DownloadServerTopic.Progress) {
+        continue;
+      }
+      this.events.on(topic, (p) => {
+        // A throttled progress must never land after the event that supersedes it.
+        this.flushProgressOf(p.id);
+        this.transport.broadcast(topic, p);
+      });
+    }
 
     this.events.on(DownloadServerTopic.Progress, (p) => {
       this.pendingProgress.set(p.id, p);
@@ -110,12 +114,17 @@ export class DownloadGateway extends Gateway<DownloadClientEvent> implements OnM
   }
 
   private flushProgress(): void {
-    if (this.pendingProgress.size === 0) {
+    for (const id of [...this.pendingProgress.keys()]) {
+      this.flushProgressOf(id);
+    }
+  }
+
+  private flushProgressOf(id: string): void {
+    const payload = this.pendingProgress.get(id);
+    if (!payload) {
       return;
     }
-    for (const [, payload] of this.pendingProgress) {
-      this.transport.broadcast(DownloadServerTopic.Progress, payload);
-    }
-    this.pendingProgress.clear();
+    this.pendingProgress.delete(id);
+    this.transport.broadcast(DownloadServerTopic.Progress, payload);
   }
 }
