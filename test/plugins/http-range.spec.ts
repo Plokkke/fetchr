@@ -1,67 +1,115 @@
-import { PassThrough } from 'node:stream';
-
-import axios, { AxiosResponse } from 'axios';
+import { createServer, IncomingHttpHeaders, RequestListener, Server } from 'node:http';
+import { AddressInfo } from 'node:net';
+import { buffer } from 'node:stream/consumers';
 
 import { openHttpStream } from '@/plugins/http-range';
 
-function response(status: number, headers: Record<string, string> = {}): AxiosResponse<PassThrough> {
-  return {
-    data: new PassThrough(),
-    headers,
-    status,
-    statusText: '',
-    config: {},
-  } as unknown as AxiosResponse<PassThrough>;
-}
+// Real sockets: the unit default (16 ms) only fits in-memory tests.
+jest.setTimeout(2000);
 
-afterEach(() => jest.restoreAllMocks());
+const BODY = Buffer.from('0123456789');
 
 describe('openHttpStream', () => {
-  it('sends no Range header when starting from 0', async () => {
-    const get = jest.spyOn(axios, 'get').mockResolvedValueOnce(response(200, { etag: '"e1"' }));
+  let server: Server | undefined;
+  let received: IncomingHttpHeaders;
 
-    const opened = await openHttpStream('https://cdn.test/f', { from: 0 });
+  async function serve(listener: RequestListener): Promise<string> {
+    server = createServer((req, res) => {
+      received = req.headers;
+      listener(req, res);
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(<AddressInfo>server.address()).port}/f`;
+  }
+
+  afterEach(async () => {
+    server?.closeAllConnections();
+    await new Promise((resolve) => (server ? server.close(resolve) : resolve(undefined)));
+    server = undefined;
+  });
+
+  it('streams the whole body without Range when starting from 0', async () => {
+    const url = await serve((_req, res) => res.writeHead(200, { etag: '"e1"' }).end(BODY));
+
+    const opened = await openHttpStream(url, { from: 0 });
 
     expect(opened).toMatchObject({ from: 0, etag: '"e1"' });
-    expect(get).toHaveBeenCalledWith('https://cdn.test/f', expect.objectContaining({ headers: {} }));
+    expect(await buffer(opened.stream)).toEqual(BODY);
+    expect(received.range).toBeUndefined();
+    expect(received['accept-encoding']).toBe('identity');
   });
 
   it('asks for the offset with If-Range and honours a matching 206', async () => {
-    const get = jest
-      .spyOn(axios, 'get')
-      .mockResolvedValueOnce(response(206, { 'content-range': 'bytes 500-999/1000', etag: '"e1"' }));
-
-    const opened = await openHttpStream('https://cdn.test/f', { from: 500, etag: '"e1"' });
-
-    expect(opened.from).toBe(500);
-    expect(get).toHaveBeenCalledWith(
-      'https://cdn.test/f',
-      expect.objectContaining({ headers: { Range: 'bytes=500-', 'If-Range': '"e1"' } }),
+    const url = await serve((_req, res) =>
+      res.writeHead(206, { 'content-range': 'bytes 4-9/10', etag: '"e1"' }).end(BODY.subarray(4)),
     );
+
+    const opened = await openHttpStream(url, { from: 4, etag: '"e1"' });
+
+    expect(opened.from).toBe(4);
+    expect((await buffer(opened.stream)).toString()).toBe('456789');
+    expect(received).toMatchObject({ range: 'bytes=4-', 'if-range': '"e1"' });
   });
 
   it('reports a full-body 200 as a restart from 0', async () => {
-    jest.spyOn(axios, 'get').mockResolvedValueOnce(response(200, { etag: '"e2"' }));
+    const url = await serve((_req, res) => res.writeHead(200, { etag: '"e2"' }).end(BODY));
 
-    const opened = await openHttpStream('https://cdn.test/f', { from: 500, etag: '"e1"' });
+    const opened = await openHttpStream(url, { from: 4, etag: '"e1"' });
 
     expect(opened).toMatchObject({ from: 0, etag: '"e2"' });
+    opened.stream.destroy();
   });
 
   it('refuses a 206 that starts elsewhere than requested', async () => {
-    const res = response(206, { 'content-range': 'bytes 0-999/1000' });
-    jest.spyOn(axios, 'get').mockResolvedValueOnce(res);
+    const url = await serve((_req, res) => res.writeHead(206, { 'content-range': 'bytes 0-9/10' }).end(BODY));
 
-    await expect(openHttpStream('https://cdn.test/f', { from: 500 })).rejects.toThrow(/from offset 0, expected 500/);
-    expect(res.data.destroyed).toBe(true);
+    await expect(openHttpStream(url, { from: 4 })).rejects.toThrow(/from offset 0, expected 4/);
   });
 
-  it('lets only 200 and 206 through the status filter', async () => {
-    const get = jest.spyOn(axios, 'get').mockResolvedValueOnce(response(206, { 'content-range': 'bytes 1-1/2' }));
+  it.each([204, 404, 416, 503])('rejects status %i', async (status) => {
+    const url = await serve((_req, res) => res.writeHead(status).end());
 
-    await openHttpStream('https://cdn.test/f', { from: 1 });
+    await expect(openHttpStream(url, { from: 0 })).rejects.toThrow(String(status));
+  });
 
-    const { validateStatus } = get.mock.calls[0][1] as { validateStatus: (s: number) => boolean };
-    expect([200, 206, 416, 404].map(validateStatus)).toEqual([true, true, false, false]);
+  it('follows redirects to the file', async () => {
+    const url = await serve((req, res) =>
+      req.url === '/f' ? res.writeHead(302, { location: '/real' }).end() : res.end(BODY),
+    );
+
+    expect(await buffer((await openHttpStream(url, { from: 0 })).stream)).toEqual(BODY);
+  });
+
+  it('closes the connection when the stream is destroyed', async () => {
+    let closed: Promise<void> | undefined;
+    const url = await serve((_req, res) => {
+      closed = new Promise((resolve) => res.on('close', resolve));
+      res.writeHead(200, { 'content-length': '1000000' }).write(BODY);
+    });
+
+    const opened = await openHttpStream(url, { from: 0 });
+    opened.stream.destroy();
+
+    await closed;
+    expect(opened.stream.destroyed).toBe(true);
+  });
+
+  it('fails the stream when the host cuts the body short', async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { 'content-length': '1000' }).write(BODY);
+      setTimeout(() => res.destroy(), 20);
+    });
+
+    const opened = await openHttpStream(url, { from: 0 });
+
+    await expect(buffer(opened.stream)).rejects.toThrow();
+  });
+
+  it('names the network failure', async () => {
+    const url = await serve((_req, res) => res.end());
+    await new Promise((resolve) => server?.close(resolve));
+    server = undefined;
+
+    await expect(openHttpStream(url, { from: 0 })).rejects.toThrow(/ECONNREFUSED/);
   });
 });

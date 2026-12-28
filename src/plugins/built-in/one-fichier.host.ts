@@ -1,9 +1,9 @@
 import { Logger } from '@nestjs/common';
-import axios, { AxiosError, AxiosResponse } from 'axios';
 import { z } from 'zod';
 
 import { FileInfo, HostPlugin, OpenedStream, OpenOptions, ResolvedSource } from '@/plugins/host-plugin';
-import { headerEtag, openHttpStream } from '@/plugins/http-range';
+import { HttpError, httpFetch } from '@/plugins/http-client';
+import { headerEtag, IDENTITY_ENCODING, openHttpStream } from '@/plugins/http-range';
 import { DownloadItem } from '@/schemas/DownloadItem';
 
 export const oneFichierConfigSchema = z.object({
@@ -12,6 +12,12 @@ export const oneFichierConfigSchema = z.object({
 });
 
 export type OneFichierConfig = z.infer<typeof oneFichierConfigSchema>;
+
+const fileInfoSchema = z.object({
+  filename: z.string().nullish(),
+  size: z.number().nullish(),
+  checksum: z.string().nullish(),
+});
 
 const WEB_HEADERS = {
   'User-Agent':
@@ -37,8 +43,21 @@ export class OneFichierError extends Error {
   }
 }
 
-function getFileName(response: AxiosResponse): string {
-  const contentDisposition = response.headers['content-disposition'];
+/** An unexpected body (HTML page, plain text) is kept as the message to report. */
+function parseApiBody(body: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === 'object') {
+      return <Record<string, unknown>>parsed;
+    }
+  } catch {
+    // not JSON
+  }
+  return body ? { message: body } : {};
+}
+
+function getFileName(response: Response): string {
+  const contentDisposition = response.headers.get('content-disposition');
   if (!contentDisposition) {
     return '';
   }
@@ -46,9 +65,9 @@ function getFileName(response: AxiosResponse): string {
   return match ? match[1] : '';
 }
 
-function getContentLength(response: AxiosResponse): number | null {
-  const length = response.headers['content-length'];
-  return length ? parseInt(String(length), 10) : null;
+function getContentLength(response: Response): number | null {
+  const length = response.headers.get('content-length');
+  return length ? parseInt(length, 10) : null;
 }
 
 function parseFileSize(sizeStr: string): number | null {
@@ -157,7 +176,7 @@ export class OneFichierHostPlugin implements HostPlugin {
 
   private async fetchDirectFileInfo(url: string): Promise<FileInfo> {
     try {
-      const response = await axios.head(url);
+      const response = await httpFetch(url, { method: 'HEAD', headers: IDENTITY_ENCODING });
       const fileName = getFileName(response) || (url.split('/').pop() ?? '') || 'unknown';
       return { fileName, size: getContentLength(response), etag: headerEtag(response) };
     } catch (error) {
@@ -166,28 +185,22 @@ export class OneFichierHostPlugin implements HostPlugin {
     }
   }
 
+  private async callApi(path: string, url: string): Promise<Record<string, unknown>> {
+    const response = await httpFetch(`https://api.${this.config.host}/v1/${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${this.config.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    return parseApiBody(await response.text());
+  }
+
   private async fetchFileInfo(url: string): Promise<FileInfo> {
     if (this.isPremium) {
       try {
-        const response = await axios.post(
-          `https://api.${this.config.host}/v1/file/info.cgi`,
-          { url },
-          {
-            headers: {
-              Authorization: `Bearer ${this.config.apiKey}`,
-              'Content-Type': 'application/json',
-            },
-          },
-        );
-
-        if (response.data?.filename) {
-          return {
-            fileName: response.data.filename,
-            size: response.data.size ?? null,
-            checksum: response.data.checksum ?? null,
-          };
+        const info = fileInfoSchema.parse(await this.callApi('file/info.cgi', url));
+        if (info.filename) {
+          return { fileName: info.filename, size: info.size ?? null, checksum: info.checksum ?? null };
         }
-
         this.logger.warn(`API file/info: no filename in response`);
       } catch (error) {
         this.logger.warn(
@@ -200,8 +213,8 @@ export class OneFichierHostPlugin implements HostPlugin {
   }
 
   private async fetchFileInfoFromPage(url: string): Promise<FileInfo> {
-    const response = await axios.get(url, { headers: WEB_HEADERS });
-    const html = response.data as string;
+    const response = await httpFetch(url, { headers: WEB_HEADERS });
+    const html = await response.text();
     detectErrors(html);
 
     const fileNameMatch =
@@ -229,53 +242,47 @@ export class OneFichierHostPlugin implements HostPlugin {
   }
 
   private async resolveDownloadUrlPremium(url: string): Promise<string> {
-    const response = await axios
-      .post(
-        `https://api.${this.config.host}/v1/download/get_token.cgi`,
-        { url },
-        {
-          headers: {
-            Authorization: `Bearer ${this.config.apiKey}`,
-            'Content-Type': 'application/json',
-          },
-        },
-      )
-      .catch((error: AxiosError) => {
-        const data = error.response?.data as Record<string, string> | undefined;
-        const message = data?.message ?? error.message;
-        if (error.response?.status === 403) {
-          throw new OneFichierError(`1fichier API access denied: ${message}`, 15 * 60 * 1000);
-        }
-        throw new OneFichierError(`1fichier API error: ${message}`);
-      });
+    const token = await this.callApi('download/get_token.cgi', url).catch((error: unknown) => {
+      if (!(error instanceof HttpError)) {
+        throw new OneFichierError(`1fichier API error: ${error instanceof Error ? error.message : error}`);
+      }
+      const message = parseApiBody(error.body).message ?? error.message;
+      if (error.status === 403) {
+        throw new OneFichierError(`1fichier API access denied: ${message}`, 15 * 60 * 1000);
+      }
+      throw new OneFichierError(`1fichier API error: ${message}`);
+    });
 
-    if (response.data.status !== 'OK') {
-      throw new OneFichierError(`1fichier API error: ${response.data.message ?? JSON.stringify(response.data)}`);
+    if (token.status !== 'OK' || typeof token.url !== 'string') {
+      throw new OneFichierError(`1fichier API error: ${token.message ?? JSON.stringify(token)}`);
     }
-    return response.data.url;
+    return token.url;
   }
 
   private async resolveDownloadUrlFree(url: string): Promise<string> {
-    const pageResponse = await axios.get(url, { headers: WEB_HEADERS, maxRedirects: 0 }).catch((error: AxiosError) => {
-      if (error.response?.status === 404) {
+    const page = await httpFetch(url, { headers: WEB_HEADERS, redirect: 'manual' }).catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 404) {
         throw new OneFichierError('File not found on 1fichier');
       }
-      if (error.response?.status === 503) {
+      if (error instanceof HttpError && error.status === 503) {
         throw new OneFichierError('1fichier is under maintenance', 20 * 60 * 1000);
       }
       throw error;
     });
 
-    detectErrors(pageResponse.data as string);
+    detectErrors(await page.text());
     this.logger.debug('Waiting for free download timer...');
     await sleep(FREE_DOWNLOAD_WAIT_MS);
 
-    const postResponse = await axios.post(url, '', {
+    const postResponse = await httpFetch(url, {
+      method: 'POST',
+      body: '',
       headers: { ...WEB_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded' },
     });
 
-    detectErrors(postResponse.data as string);
-    const downloadLink = extractDownloadLink(postResponse.data as string);
+    const html = await postResponse.text();
+    detectErrors(html);
+    const downloadLink = extractDownloadLink(html);
     if (!downloadLink) {
       throw new OneFichierError('Could not extract download link from 1fichier page');
     }
