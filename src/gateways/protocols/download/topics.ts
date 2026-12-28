@@ -12,6 +12,7 @@ export enum DownloadClientTopic {
   Remove = 'remove',
   Clear = 'clear',
   Update = 'update',
+  Prioritize = 'prioritize',
 }
 
 const registerPayloadSchema = z.object({
@@ -24,6 +25,7 @@ const resumePayloadSchema = z.object({ id: z.string() });
 const removePayloadSchema = z.object({ id: z.string() });
 const clearPayloadSchema = z.object({}).strict();
 const updatePayloadSchema = z.object({ id: z.string(), metadata: z.record(z.string(), z.string()) });
+const prioritizePayloadSchema = z.object({ id: z.string(), priority: z.boolean() });
 
 export type RegisterPayload = z.infer<typeof registerPayloadSchema>;
 export type CancelPayload = z.infer<typeof cancelPayloadSchema>;
@@ -32,6 +34,7 @@ export type ResumePayload = z.infer<typeof resumePayloadSchema>;
 export type RemovePayload = z.infer<typeof removePayloadSchema>;
 export type ClearPayload = z.infer<typeof clearPayloadSchema>;
 export type UpdatePayload = z.infer<typeof updatePayloadSchema>;
+export type PrioritizePayload = z.infer<typeof prioritizePayloadSchema>;
 
 export const downloadClientEventSchema = z.discriminatedUnion('topic', [
   z.object({ topic: z.literal(DownloadClientTopic.Register), payload: registerPayloadSchema }),
@@ -41,6 +44,7 @@ export const downloadClientEventSchema = z.discriminatedUnion('topic', [
   z.object({ topic: z.literal(DownloadClientTopic.Remove), payload: removePayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Clear), payload: clearPayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Update), payload: updatePayloadSchema }),
+  z.object({ topic: z.literal(DownloadClientTopic.Prioritize), payload: prioritizePayloadSchema }),
 ]);
 
 export type DownloadClientEvent<T extends DownloadClientTopic = DownloadClientTopic> = Extract<
@@ -129,7 +133,7 @@ const failedPayloadSchema = downloadingInfosSchema.pick({
 });
 const canceledPayloadSchema = z.object({ id: z.string(), metadata: metadataField });
 const removedPayloadSchema = z.object({ id: z.string(), metadata: metadataField });
-const updatedPayloadSchema = downloadingInfosSchema.pick({ id: true, metadata: true });
+const updatedPayloadSchema = downloadingInfosSchema.pick({ id: true, metadata: true, priority: true });
 const listPayloadSchema = z.array(downloadingInfosSchema);
 
 export type RegisteredPayload = z.infer<typeof registeredPayloadSchema>;

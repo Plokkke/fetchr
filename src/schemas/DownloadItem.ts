@@ -43,6 +43,7 @@ export const downloadingInfosSchema = z.object({
   etag: z.string().nullable().optional(),
   checksum: z.string().nullable().optional(),
   paused: z.boolean().optional(),
+  priority: z.boolean().optional(),
   createdAt: z.coerce.date(),
   downloadedAt: z.coerce.date().nullable(),
   completedAt: z.coerce.date().nullable(),

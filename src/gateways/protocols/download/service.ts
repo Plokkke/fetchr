@@ -70,6 +70,13 @@ export class DownloadGateway extends Gateway<DownloadClientEvent> implements OnM
         }
         return resumed;
       },
+      [DownloadClientTopic.Prioritize]: (_client, payload) => {
+        const updated = this.engine.setPriority(payload.id, payload.priority);
+        if (!updated) {
+          throw new Error(`Download ${payload.id} is unknown or already finished`);
+        }
+        return updated;
+      },
     };
     this.subscriptionHandlers = {
       [DownloadServerTopic.List]: (client) => {

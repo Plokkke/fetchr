@@ -16,6 +16,7 @@ import { extractArchive } from '@/services/archive-extractor';
 import { DownloadEventEmitter } from '@/services/download-events';
 import { progressTracker, SpeedSample } from '@/services/download-progress';
 import { remoteChanged, resetForRequeue } from '@/services/download-restore';
+import { nextMove } from '@/services/download-scheduler';
 import { RequestContext } from '@/services/request-context';
 import {
   adoptPartial,
@@ -31,7 +32,6 @@ import {
 import { LiveItem, PersistedItem, persistedToInfos, StateStore } from '@/services/state-store';
 import { humanFileSize } from '@/utils';
 
-const ACTIVE_DOWNLOAD_STATUSES = [DownloadStatus.Downloading, DownloadStatus.Extracting];
 const TERMINAL_STATUSES = [DownloadStatus.Completed, DownloadStatus.Failed];
 const RESUMABLE_STATUSES = [
   DownloadStatus.Resolving,
@@ -40,6 +40,8 @@ const RESUMABLE_STATUSES = [
   DownloadStatus.Extracting,
 ];
 const MAX_RESTART_ATTEMPTS = 3;
+/** At boot, how long slots wait for every restored link so the queue order can apply. */
+const RESTORE_GRACE_MS = 15_000;
 
 type ActiveDownload = {
   item: DownloadItem;
@@ -52,6 +54,10 @@ type ActiveDownload = {
   restartAttempts: number;
   /** Set after a failed resume so the next attempt discards the partial file. */
   freshStart?: boolean;
+  /** Identifies the transfer owning the item; cleared when it is suspended or done. */
+  attempt?: symbol;
+  /** Settles once the latest transfer no longer touches the partial file. */
+  transfer?: Promise<void>;
 };
 
 @Injectable()
@@ -59,6 +65,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(DownloadEngine.name);
   private items: ActiveDownload[] = [];
   private shuttingDown = false;
+  private restoring = false;
 
   constructor(
     private readonly registry: PluginRegistry,
@@ -80,7 +87,19 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       this.items.push(await this.restore(p));
     }
     await this.stateStore.flushNow();
-    this.tickResolves();
+    void this.startRestored();
+  }
+
+  /** Without this wait, the first link to resolve would take a slot whatever its rank. */
+  private async startRestored(): Promise<void> {
+    this.restoring = true;
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, RESTORE_GRACE_MS);
+    });
+    await Promise.race([Promise.all(this.tickResolves()), grace]);
+    clearTimeout(timer);
+    this.restoring = false;
     this.tickDownloads();
   }
 
@@ -231,12 +250,31 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     item.infos.paused = true;
     if (item.infos.status === DownloadStatus.Downloading) {
       this.logger.log(`Suspending ${item.infos.fileName}`);
-      const stream = item.stream;
-      this.markSuspended(item);
-      stream?.destroy();
+      this.releaseSlot(item);
       this.dequeue();
     }
     this.stateStore.scheduleFlush();
+    return item.infos;
+  }
+
+  private releaseSlot(item: ActiveDownload): void {
+    const stream = item.stream;
+    this.markSuspended(item);
+    stream?.destroy();
+  }
+
+  /** Takes effect at once: a priority download may replace a running one that is not. */
+  setPriority(id: string, priority: boolean): DownloadingInfos | undefined {
+    const item = this.items.find((d) => d.infos.id === id);
+    if (!item || TERMINAL_STATUSES.includes(item.infos.status)) {
+      return undefined;
+    }
+
+    item.infos.priority = priority;
+    this.logger.log(`Priority ${priority ? 'set on' : 'removed from'} ${item.infos.fileName || item.item.url}`);
+    this.eventEmitter.emit(DownloadServerTopic.Updated, { id, metadata: item.infos.metadata, priority });
+    this.stateStore.scheduleFlush();
+    this.dequeue();
     return item.infos;
   }
 
@@ -363,6 +401,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     active.infos.speed = 0;
     active.infos.eta = null;
     active.stream = undefined;
+    active.attempt = undefined;
     this.stateStore.scheduleFlush();
     this.emitProgress(active);
     this.eventEmitter.emit(DownloadServerTopic.Suspended, this.lifecyclePayload(active));
@@ -378,23 +417,39 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     };
   }
 
-  private async startStream(active: ActiveDownload): Promise<void> {
+  /** Takes the slot at once, but waits for a previous transfer to let go of the partial file. */
+  private startTransfer(active: ActiveDownload): void {
+    const attempt = Symbol('transfer');
+    active.attempt = attempt;
+    active.infos.status = DownloadStatus.Downloading;
+    this.stateStore.scheduleFlush();
+    const previous = active.transfer ?? Promise.resolve();
+    active.transfer = previous.catch(() => {}).then(() => this.runTransfer(active, attempt));
+  }
+
+  private owns(active: ActiveDownload, attempt: symbol): boolean {
+    return !this.shuttingDown && active.attempt === attempt && this.items.includes(active);
+  }
+
+  private async runTransfer(active: ActiveDownload, attempt: symbol): Promise<void> {
+    if (!this.owns(active, attempt)) {
+      return;
+    }
     if (!active.resolved) {
       this.fail(active, `Cannot start download for ${active.item.url}: not resolved`);
       return;
     }
 
-    active.infos.status = DownloadStatus.Downloading;
-    this.stateStore.scheduleFlush();
-
-    let stream: Readable | undefined;
     try {
       const plan = active.freshStart ? FRESH_START : await this.prepareResume(active);
       active.freshStart = false;
 
       const opened = await active.resolved.open({ from: plan.from, etag: active.infos.etag });
-      stream = opened.stream;
-      active.stream = stream;
+      if (!this.owns(active, attempt)) {
+        opened.stream.destroy();
+        return;
+      }
+      active.stream = opened.stream;
       active.infos.etag = opened.etag ?? active.infos.etag;
 
       const effective = opened.from === plan.from ? plan : FRESH_START;
@@ -403,9 +458,9 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       }
       this.logStart(active, effective);
 
-      await this.pipeToFile(active, stream, effective);
+      await this.pipeToFile(active, opened.stream, effective);
     } catch (error) {
-      await this.handleStreamFailure(active, stream, error);
+      await this.handleStreamFailure(active, attempt, error);
     }
   }
 
@@ -421,20 +476,16 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     this.logger.log(`Downloading ${active.infos.fileName} (${value}${unit}${resume})`);
   }
 
-  /** A failure only counts if it comes from the stream the item still owns: a cancelled, suspended or superseded stream is ignored. */
-  private async handleStreamFailure(
-    active: ActiveDownload,
-    stream: Readable | undefined,
-    error: unknown,
-  ): Promise<void> {
-    if (this.shuttingDown || !this.items.includes(active) || active.stream !== stream) {
+  /** A failure only counts if it comes from the transfer still owning the item: a cancelled, suspended or superseded one is ignored. */
+  private async handleStreamFailure(active: ActiveDownload, attempt: symbol, error: unknown): Promise<void> {
+    if (!this.owns(active, attempt)) {
       return;
     }
     if (error instanceof ResumeMismatchError && !active.freshStart) {
       this.logger.warn(`Resume rejected for ${active.infos.fileName}: ${error.message}. Restarting from 0`);
       active.freshStart = true;
       discardPartial(active.filePath);
-      await this.startStream(active);
+      await this.runTransfer(active, attempt);
       return;
     }
     this.fail(active, `Download failed for ${active.item.url}: ${error instanceof Error ? error.message : error}`);
@@ -449,7 +500,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     await pipeline(
       stream,
       new OverlapVerifier(plan.expectedTail),
-      progressTracker(active.infos, active.speedSamples, () => this.emitProgress(active)),
+      progressTracker(active.infos, active.speedSamples, () => this.onBytesReceived(active)),
       openPartForWrite(partPath, plan),
     );
 
@@ -499,6 +550,15 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     }
   }
 
+  /** Only bytes missing from the partial get here: the restart limit targets downloads that never advance. */
+  private onBytesReceived(active: ActiveDownload): void {
+    if (active.restartAttempts > 0) {
+      active.restartAttempts = 0;
+      this.stateStore.scheduleFlush();
+    }
+    this.emitProgress(active);
+  }
+
   private emitProgress(active: ActiveDownload): void {
     this.eventEmitter.emit(DownloadServerTopic.Progress, {
       id: active.infos.id,
@@ -540,6 +600,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     active.infos.status = DownloadStatus.Completed;
     active.infos.progress = 1;
     active.infos.completedAt = new Date();
+    active.attempt = undefined;
     void active.resolved?.close?.().catch(() => {});
     active.resolved = undefined;
     active.stream = undefined;
@@ -566,10 +627,11 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     this.tickResolves();
   }
 
-  private tickResolves(): void {
+  private tickResolves(): Promise<void>[] {
     if (this.shuttingDown) {
-      return;
+      return [];
     }
+    const resolves: Promise<void>[] = [];
     for (const item of this.items) {
       if (item.infos.status !== DownloadStatus.Queued) {
         continue;
@@ -580,25 +642,22 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
         continue;
       }
       this.logger.log(`Resolving ${item.item.url}`);
-      void this.resolveItem(item, plugin);
+      resolves.push(this.resolveItem(item, plugin));
     }
+    return resolves;
   }
 
   private tickDownloads(): void {
-    if (this.shuttingDown) {
+    if (this.shuttingDown || this.restoring) {
       return;
     }
-    while (true) {
-      const downloadingCount = this.items.filter((d) => ACTIVE_DOWNLOAD_STATUSES.includes(d.infos.status)).length;
-      if (downloadingCount >= this.maxConcurrent) {
-        return;
+    for (let move = nextMove(this.items, this.maxConcurrent); move; move = nextMove(this.items, this.maxConcurrent)) {
+      if (move.preempt) {
+        this.logger.log(`${move.start.infos.fileName} takes the slot of ${move.preempt.infos.fileName}`);
+        this.releaseSlot(move.preempt);
       }
-      const next = this.items.find((d) => d.infos.status === DownloadStatus.Suspended && !d.infos.paused);
-      if (!next) {
-        return;
-      }
-      this.logger.log(`Starting download for ${next.infos.fileName}`);
-      void this.startStream(next);
+      this.logger.log(`Starting download for ${move.start.infos.fileName}`);
+      this.startTransfer(move.start);
     }
   }
 
