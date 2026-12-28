@@ -208,6 +208,22 @@ describe('DownloadEngine restart', () => {
     expect(fs.existsSync(h.partPath)).toBe(true);
   });
 
+  it.each([DownloadStatus.Queued, DownloadStatus.Resolving, DownloadStatus.Suspended])(
+    'does not count a restart against a download that had not started (%s)',
+    async (status) => {
+      const h = buildHarness(content);
+      const persisted = persistedDownloading(h.filePath, { status });
+      persisted.restartAttempts = 3;
+
+      h.stateStore.load.mockResolvedValue([persisted]);
+      await h.engine.onApplicationBootstrap();
+      const outcome = await h.settled;
+
+      expect(outcome.topic).toBe(DownloadServerTopic.Completed);
+      expect(fs.readFileSync(h.filePath).equals(content)).toBe(true);
+    },
+  );
+
   it.each([
     ['forgets past restarts once new bytes arrive', 800, 0],
     ['keeps counting restarts while nothing new arrives', content.length, 3],

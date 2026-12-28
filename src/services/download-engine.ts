@@ -39,6 +39,8 @@ const RESUMABLE_STATUSES = [
   DownloadStatus.Downloading,
   DownloadStatus.Extracting,
 ];
+/** A restart only counts against these: a download still waiting for its slot cannot have caused it. */
+const STARTED_STATUSES = [DownloadStatus.Downloading, DownloadStatus.Extracting];
 const MAX_RESTART_ATTEMPTS = 3;
 /** At boot, how long slots wait for every restored link so the queue order can apply. */
 const RESTORE_GRACE_MS = 15_000;
@@ -120,7 +122,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       return active;
     }
 
-    if (!infos.paused) {
+    if (STARTED_STATUSES.includes(infos.status)) {
       active.restartAttempts += 1;
     }
     if (active.restartAttempts > MAX_RESTART_ATTEMPTS) {

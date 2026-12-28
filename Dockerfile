@@ -1,4 +1,4 @@
-ARG NODE_VERSION=24.21.0
+ARG NODE_VERSION=26.15.1
 
 # Built once on the runner's own platform: the output is plain JavaScript (no native module among the
 # production dependencies), so the target images only copy it and multi-arch builds need no emulation.
