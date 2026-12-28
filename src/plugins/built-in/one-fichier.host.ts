@@ -48,7 +48,7 @@ function getFileName(response: AxiosResponse): string {
 
 function getContentLength(response: AxiosResponse): number | null {
   const length = response.headers['content-length'];
-  return length ? parseInt(length, 10) : null;
+  return length ? parseInt(String(length), 10) : null;
 }
 
 function parseFileSize(sizeStr: string): number | null {
