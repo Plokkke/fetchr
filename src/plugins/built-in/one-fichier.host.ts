@@ -37,8 +37,9 @@ export class OneFichierError extends Error {
   constructor(
     message: string,
     public readonly retryAfterMs?: number,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'OneFichierError';
   }
 }
@@ -244,13 +245,15 @@ export class OneFichierHostPlugin implements HostPlugin {
   private async resolveDownloadUrlPremium(url: string): Promise<string> {
     const token = await this.callApi('download/get_token.cgi', url).catch((error: unknown) => {
       if (!(error instanceof HttpError)) {
-        throw new OneFichierError(`1fichier API error: ${error instanceof Error ? error.message : error}`);
+        throw new OneFichierError(`1fichier API error: ${error instanceof Error ? error.message : error}`, undefined, {
+          cause: error,
+        });
       }
       const message = parseApiBody(error.body).message ?? error.message;
       if (error.status === 403) {
         throw new OneFichierError(`1fichier API access denied: ${message}`, 15 * 60 * 1000);
       }
-      throw new OneFichierError(`1fichier API error: ${message}`);
+      throw new OneFichierError(`1fichier API error: ${message}`, undefined, { cause: error });
     });
 
     if (token.status !== 'OK' || typeof token.url !== 'string') {

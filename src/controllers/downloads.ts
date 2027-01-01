@@ -84,6 +84,16 @@ export class DownloadController {
     return resumed;
   }
 
+  @Post('/:id/retry')
+  async retryDownload(@Param('id') id: string): Promise<DownloadingInfos> {
+    this.getDownload(id);
+    const retried = await this.engine.retry(id);
+    if (!retried) {
+      throw new ConflictException('only a failed item whose link was not registered again can be retried');
+    }
+    return retried;
+  }
+
   @Delete('/:id')
   cancelDownload(@Param('id') id: string): { success: boolean } {
     const item = this.getDownload(id);

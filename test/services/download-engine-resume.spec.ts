@@ -21,7 +21,7 @@ jest.setTimeout(5000);
 const URL = 'https://host.test/movie';
 const FILE_NAME = 'movie.mkv';
 
-type HostBehaviour = { honourRange?: boolean; serve?: (from: number) => Buffer };
+type HostBehaviour = { honourRange?: boolean; serve?: (from: number) => Buffer; retryDelays?: number[] };
 
 function buildHarness(content: Buffer, behaviour: HostBehaviour = {}, persisted: PersistedItem[] = []) {
   const events = new DownloadEventEmitter();
@@ -48,6 +48,7 @@ function buildHarness(content: Buffer, behaviour: HostBehaviour = {}, persisted:
     stateStore as unknown as StateStore,
     downloadsPath,
     1,
+    behaviour.retryDelays ?? [],
   );
   const filePath = path.join(downloadsPath, FILE_NAME);
   const settled = new Promise<{ topic: DownloadServerTopic; payload: unknown }>((resolve) => {
@@ -332,6 +333,110 @@ describe('DownloadEngine suspend / resume', () => {
     expect(canceled).toHaveBeenCalledTimes(1);
     expect(failed).not.toHaveBeenCalled();
     expect(fs.existsSync(h.partPath)).toBe(false);
+  });
+});
+
+describe('DownloadEngine retry', () => {
+  const content = randomBytes(3000);
+  const timeout = () => Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+
+  it('tries again after a network error and resumes from the partial', async () => {
+    const h = buildHarness(content, { retryDelays: [1, 1] });
+    fs.writeFileSync(h.partPath, content.subarray(0, 800));
+    h.open.mockRejectedValueOnce(timeout()).mockRejectedValueOnce(timeout());
+
+    await h.engine.download({ url: URL });
+    const outcome = await h.settled;
+
+    expect(outcome.topic).toBe(DownloadServerTopic.Completed);
+    expect(h.open).toHaveBeenCalledTimes(3);
+    expect(fs.readFileSync(h.filePath).equals(content)).toBe(true);
+    expect(h.engine.list()[0]).toMatchObject({ error: null, retryAt: null });
+  });
+
+  it('tries again when the link could not be resolved', async () => {
+    const h = buildHarness(content, { retryDelays: [1] });
+    h.plugin.resolve.mockRejectedValueOnce(timeout());
+
+    await h.engine.download({ url: URL });
+
+    expect((await h.settled).topic).toBe(DownloadServerTopic.Completed);
+    expect(h.plugin.resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails once every retry is spent', async () => {
+    const h = buildHarness(content, { retryDelays: [1, 1] });
+    h.open.mockRejectedValue(timeout());
+
+    await h.engine.download({ url: URL });
+
+    expect((await h.settled).topic).toBe(DownloadServerTopic.Failed);
+    expect(h.open).toHaveBeenCalledTimes(3);
+  });
+
+  it('fails at once on an error that retrying cannot fix', async () => {
+    const h = buildHarness(content, { retryDelays: [1, 1] });
+    h.open.mockRejectedValue(new Error('File not found'));
+
+    await h.engine.download({ url: URL });
+
+    expect((await h.settled).topic).toBe(DownloadServerTopic.Failed);
+    expect(h.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives its slot to another download while it waits', async () => {
+    const h = buildHarness(content, { retryDelays: [60_000] });
+    h.open.mockRejectedValueOnce(timeout());
+    const first = await h.engine.download({ url: URL });
+    await waitFor(() => Boolean(first.retryAt));
+
+    expect(first).toMatchObject({ status: DownloadStatus.Suspended, error: expect.stringContaining('Timeout') });
+    await h.engine.download({ url: `${URL}-2` });
+
+    expect((await h.settled).topic).toBe(DownloadServerTopic.Completed);
+    expect(first.status).toBe(DownloadStatus.Suspended);
+    h.engine.cancel(first.id);
+  });
+
+  it('skips the wait on demand', async () => {
+    const h = buildHarness(content, { retryDelays: [60_000] });
+    h.open.mockRejectedValueOnce(timeout());
+    const infos = await h.engine.download({ url: URL });
+    await waitFor(() => Boolean(infos.retryAt));
+
+    expect(await h.engine.retry(infos.id)).toBe(infos);
+
+    expect((await h.settled).topic).toBe(DownloadServerTopic.Completed);
+  });
+
+  it('resumes a failed download from its partial on demand, once', async () => {
+    const h = buildHarness(content);
+    fs.writeFileSync(h.partPath, content.subarray(0, 800));
+    h.open.mockRejectedValueOnce(timeout());
+    const infos = await h.engine.download({ url: URL });
+    await h.settled;
+    const resumed = h.on(DownloadServerTopic.Resumed);
+
+    const answers = await Promise.all([h.engine.retry(infos.id), h.engine.retry(infos.id)]);
+
+    expect(answers).toEqual([infos, undefined]);
+    expect(resumed).toHaveBeenCalledTimes(1);
+    await waitFor(() => infos.status === DownloadStatus.Completed);
+    expect(infos.error).toBeNull();
+    expect(fs.readFileSync(h.filePath).equals(content)).toBe(true);
+  });
+
+  it('refuses to retry a link registered again, or a download that did not fail', async () => {
+    const h = buildHarness(content);
+    h.open.mockRejectedValueOnce(timeout());
+    const failed = await h.engine.download({ url: URL });
+    await h.settled;
+    const again = await h.engine.download({ url: URL });
+
+    expect(await h.engine.retry(failed.id)).toBeUndefined();
+    await waitFor(() => again.status === DownloadStatus.Completed);
+    expect(await h.engine.retry(again.id)).toBeUndefined();
+    expect(await h.engine.retry('missing')).toBeUndefined();
   });
 });
 

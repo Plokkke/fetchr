@@ -16,6 +16,7 @@ import { extractArchive } from '@/services/archive-extractor';
 import { DownloadEventEmitter } from '@/services/download-events';
 import { progressTracker, SpeedSample } from '@/services/download-progress';
 import { remoteChanged, resetForRequeue } from '@/services/download-restore';
+import { IncompleteFileError, nextRetryDelay, RETRY_DELAYS_MS, RetryState } from '@/services/download-retry';
 import { nextMove } from '@/services/download-scheduler';
 import { RequestContext } from '@/services/request-context';
 import {
@@ -54,6 +55,7 @@ type ActiveDownload = {
   filePath: string;
   speedSamples: { current: SpeedSample[] };
   restartAttempts: number;
+  retry: RetryState;
   /** Set after a failed resume so the next attempt discards the partial file. */
   freshStart?: boolean;
   /** Identifies the transfer owning the item; cleared when it is suspended or done. */
@@ -75,6 +77,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly stateStore: StateStore,
     private readonly downloadsPath: string,
     private readonly maxConcurrent: number,
+    private readonly retryDelays: readonly number[] = RETRY_DELAYS_MS,
   ) {
     fs.mkdirSync(this.downloadsPath, { recursive: true });
     this.stateStore.setSource(() => this.snapshot());
@@ -117,6 +120,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       filePath: p.filePath,
       speedSamples: { current: [] },
       restartAttempts: p.restartAttempts ?? 0,
+      retry: { attempts: 0, furthest: 0 },
     };
     if (TERMINAL_STATUSES.includes(infos.status)) {
       return active;
@@ -131,17 +135,23 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       return active;
     }
 
-    await this.cleanupExtraction(infos.fileName);
-    resetForRequeue(infos, p.filePath ? await adoptPartial(p.filePath) : 0);
+    await this.requeue(active);
     this.logger.log(
       `Re-queued ${p.item.url} (restart attempt ${active.restartAttempts}/${MAX_RESTART_ATTEMPTS}, ${infos.downloaded} bytes on disk)`,
     );
     return active;
   }
 
+  /** Back to the queue, keeping the partial file so the next transfer resumes from it. */
+  private async requeue({ infos, filePath }: ActiveDownload): Promise<void> {
+    await this.cleanupExtraction(infos.fileName);
+    resetForRequeue(infos, filePath ? await adoptPartial(filePath) : 0);
+  }
+
   async onModuleDestroy(): Promise<void> {
     this.shuttingDown = true;
     for (const active of this.items) {
+      clearTimeout(active.retry.timer);
       if (!RESUMABLE_STATUSES.includes(active.infos.status)) {
         continue;
       }
@@ -213,10 +223,18 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private forget(item: ActiveDownload): void {
-    if (item.infos.status === DownloadStatus.Failed && item.filePath) {
-      discardPartial(item.filePath);
+    clearTimeout(item.retry.timer);
+    if (item.infos.status === DownloadStatus.Failed) {
+      this.discardUnsharedPartial(item);
     }
     this.eventEmitter.emit(DownloadServerTopic.Removed, { id: item.infos.id, metadata: item.infos.metadata });
+  }
+
+  /** The same link registered again after a failure writes to the same file: it must survive the old entry. */
+  private discardUnsharedPartial({ item, filePath }: ActiveDownload): void {
+    if (filePath && !this.items.some((other) => other.item.url === item.url || other.filePath === filePath)) {
+      discardPartial(filePath);
+    }
   }
 
   cancel(id: string): void {
@@ -225,13 +243,11 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       return;
     }
 
+    clearTimeout(item.retry.timer);
     item.stream?.destroy();
     void item.resolved?.close?.().catch(() => {});
     this.items = this.items.filter((d) => d.infos.id !== id);
-
-    if (item.filePath) {
-      discardPartial(item.filePath);
-    }
+    this.discardUnsharedPartial(item);
 
     this.logger.log(`Download ${item.infos.fileName} cancelled`);
     this.eventEmitter.emit(DownloadServerTopic.Canceled, { id, metadata: item.infos.metadata });
@@ -296,6 +312,35 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     return item.infos;
   }
 
+  /** Tries a failed download again from its partial file, or skips the wait before an automatic retry. */
+  async retry(id: string): Promise<DownloadingInfos | undefined> {
+    const item = this.items.find((d) => d.infos.id === id);
+    if (item?.infos.retryAt) {
+      this.endRetryWait(item);
+      return item.infos;
+    }
+    if (item?.infos.status !== DownloadStatus.Failed || this.isRegisteredAgain(item)) {
+      return undefined;
+    }
+
+    this.logger.log(`Retrying ${item.infos.fileName || item.item.url}`);
+    // Neither failed nor queued until its partial is measured: nothing else may pick it up.
+    item.infos.status = DownloadStatus.Resolving;
+    item.restartAttempts = 0;
+    item.retry = { attempts: 0, furthest: 0 };
+    await this.requeue(item);
+    if (!this.items.includes(item)) {
+      return undefined;
+    }
+    this.eventEmitter.emit(DownloadServerTopic.Resumed, this.lifecyclePayload(item));
+    this.tickResolves();
+    return item.infos;
+  }
+
+  private isRegisteredAgain(failed: ActiveDownload): boolean {
+    return this.items.some((d) => d.item.url === failed.item.url && d.infos.status !== DownloadStatus.Failed);
+  }
+
   async resolve(url: string): Promise<FileInfo> {
     const plugin = this.registry.findHostFor(url);
     if (!plugin) {
@@ -354,6 +399,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       filePath: '',
       speedSamples: { current: [] },
       restartAttempts: 0,
+      retry: { attempts: 0, furthest: 0 },
     };
   }
 
@@ -377,7 +423,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       if (!this.items.includes(active)) {
         return;
       }
-      this.fail(active, `Resolve failed for ${active.item.url}: ${error instanceof Error ? error.message : error}`);
+      this.retryOrFail(active, 'Resolve', error);
     }
   }
 
@@ -490,7 +536,42 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       await this.runTransfer(active, attempt);
       return;
     }
-    this.fail(active, `Download failed for ${active.item.url}: ${error instanceof Error ? error.message : error}`);
+    this.retryOrFail(active, 'Download', error);
+  }
+
+  private retryOrFail(active: ActiveDownload, step: 'Resolve' | 'Download', error: unknown): void {
+    const message = `${step} failed for ${active.item.url}: ${error instanceof Error ? error.message : error}`;
+    const delay =
+      active.resolved?.resumable === false
+        ? undefined
+        : nextRetryDelay(active.retry, active.infos, error, this.retryDelays);
+    if (delay === undefined) {
+      this.fail(active, message);
+      return;
+    }
+
+    this.logger.warn(
+      `${message}. Retry ${active.retry.attempts}/${this.retryDelays.length} in ${Math.round(delay / 1000)}s`,
+    );
+    active.infos.error = message;
+    active.infos.retryAt = new Date(Date.now() + delay);
+    active.retry.timer = setTimeout(() => this.endRetryWait(active), delay);
+    if (active.resolved) {
+      this.markSuspended(active);
+    } else {
+      active.infos.status = DownloadStatus.Queued;
+      this.stateStore.scheduleFlush();
+      this.emitProgress(active);
+    }
+    this.dequeue();
+  }
+
+  private endRetryWait(active: ActiveDownload): void {
+    clearTimeout(active.retry.timer);
+    active.infos.retryAt = null;
+    active.infos.error = null;
+    this.emitProgress(active);
+    this.dequeue();
   }
 
   private async pipeToFile(active: ActiveDownload, stream: Readable, plan: ResumePlan): Promise<void> {
@@ -507,7 +588,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     );
 
     if (active.infos.size !== null && active.infos.downloaded !== active.infos.size) {
-      throw new Error(`incomplete file: ${active.infos.downloaded} of ${active.infos.size} bytes`);
+      throw new IncompleteFileError(active.infos.downloaded, active.infos.size);
     }
     await fsp.rename(partPath, active.filePath);
 
@@ -570,6 +651,8 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
       speed: active.infos.speed,
       eta: active.infos.eta,
       downloaded: active.infos.downloaded,
+      error: active.infos.error,
+      retryAt: active.infos.retryAt ?? null,
       metadata: active.infos.metadata,
     });
   }
@@ -635,7 +718,7 @@ export class DownloadEngine implements OnApplicationBootstrap, OnModuleDestroy {
     }
     const resolves: Promise<void>[] = [];
     for (const item of this.items) {
-      if (item.infos.status !== DownloadStatus.Queued) {
+      if (item.infos.status !== DownloadStatus.Queued || item.infos.retryAt) {
         continue;
       }
       const plugin = this.registry.findHostFor(item.item.url);

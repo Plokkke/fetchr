@@ -21,6 +21,7 @@ type InjectedItem = {
   filePath: string;
   speedSamples: { current: never[] };
   restartAttempts: number;
+  retry: { attempts: number; furthest: number };
 };
 
 function buildInfos(id: string, status: DownloadStatus, metadata?: Record<string, string>): DownloadingInfos {
@@ -63,6 +64,7 @@ function buildHarness() {
       filePath: '',
       speedSamples: { current: [] },
       restartAttempts: 0,
+      retry: { attempts: 0, furthest: 0 },
       ...extra,
     };
     (engine as unknown as { items: InjectedItem[] }).items.push(injected);
@@ -115,6 +117,35 @@ describe('DownloadEngine registry', () => {
       engine.remove('missing');
 
       expect(removed).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('partial file of a failed item', () => {
+    const setup = () => {
+      const h = buildHarness();
+      const filePath = path.join(h.downloadsPath, 'movie.mkv');
+      fs.writeFileSync(`${filePath}.part`, 'partial');
+      const item = { url: 'https://host.test/movie' };
+      h.inject('failed', DownloadStatus.Failed, { filePath, item });
+      return { ...h, filePath, item };
+    };
+
+    it.each(['remove', 'clearCompleted'] as const)('is deleted by %s', (action) => {
+      const { engine, filePath } = setup();
+
+      engine[action]('failed');
+
+      expect(fs.existsSync(`${filePath}.part`)).toBe(false);
+    });
+
+    it.each(['remove', 'clearCompleted'] as const)('survives %s when the link was registered again', (action) => {
+      const { engine, inject, filePath, item } = setup();
+      inject('again', DownloadStatus.Suspended, { item });
+
+      engine[action]('failed');
+
+      expect(engine.list().map((i) => i.id)).toEqual(['again']);
+      expect(fs.existsSync(`${filePath}.part`)).toBe(true);
     });
   });
 

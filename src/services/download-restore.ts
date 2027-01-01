@@ -25,6 +25,7 @@ export function resetForRequeue(infos: DownloadingInfos, partialBytes: number): 
   infos.speed = 0;
   infos.eta = null;
   infos.error = null;
+  infos.retryAt = null;
   infos.downloadedAt = null;
   infos.completedAt = null;
 }
