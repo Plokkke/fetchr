@@ -52,7 +52,7 @@ function requestedDelay(error: Error): number | undefined {
   return typeof retryAfterMs === 'number' ? retryAfterMs : undefined;
 }
 
-function isTransient(error: Error): boolean {
+function isTransientCause(error: Error): boolean {
   if (error instanceof HttpError) {
     return error.status >= 500 || TRANSIENT_HTTP_STATUSES.includes(error.status);
   }
@@ -63,6 +63,11 @@ function isTransient(error: Error): boolean {
   );
 }
 
+/** Whether the same request may well succeed later. */
+export function isTransient(error: unknown): boolean {
+  return causesOf(error).some(isTransientCause);
+}
+
 /** How long to wait before trying again, or `undefined` when it is pointless or was tried enough. */
 export function nextRetryDelay(
   state: RetryState,
@@ -70,8 +75,7 @@ export function nextRetryDelay(
   error: unknown,
   delays: readonly number[],
 ): number | undefined {
-  const causes = causesOf(error);
-  if (!causes.some(isTransient)) {
+  if (!isTransient(error)) {
     return undefined;
   }
   if (infos.downloaded > state.furthest) {
@@ -83,5 +87,5 @@ export function nextRetryDelay(
   }
   const delay = delays[state.attempts];
   state.attempts += 1;
-  return Math.max(delay, ...causes.map((cause) => requestedDelay(cause) ?? 0));
+  return Math.max(delay, ...causesOf(error).map((cause) => requestedDelay(cause) ?? 0));
 }
