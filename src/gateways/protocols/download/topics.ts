@@ -9,6 +9,7 @@ export enum DownloadClientTopic {
   Cancel = 'cancel',
   Suspend = 'suspend',
   Resume = 'resume',
+  Retry = 'retry',
   Remove = 'remove',
   Clear = 'clear',
   Update = 'update',
@@ -22,6 +23,7 @@ const registerPayloadSchema = z.object({
 const cancelPayloadSchema = z.object({ id: z.string() });
 const suspendPayloadSchema = z.object({ id: z.string() });
 const resumePayloadSchema = z.object({ id: z.string() });
+const retryPayloadSchema = z.object({ id: z.string() });
 const removePayloadSchema = z.object({ id: z.string() });
 const clearPayloadSchema = z.object({}).strict();
 const updatePayloadSchema = z.object({ id: z.string(), metadata: z.record(z.string(), z.string()) });
@@ -31,6 +33,7 @@ export type RegisterPayload = z.infer<typeof registerPayloadSchema>;
 export type CancelPayload = z.infer<typeof cancelPayloadSchema>;
 export type SuspendPayload = z.infer<typeof suspendPayloadSchema>;
 export type ResumePayload = z.infer<typeof resumePayloadSchema>;
+export type RetryPayload = z.infer<typeof retryPayloadSchema>;
 export type RemovePayload = z.infer<typeof removePayloadSchema>;
 export type ClearPayload = z.infer<typeof clearPayloadSchema>;
 export type UpdatePayload = z.infer<typeof updatePayloadSchema>;
@@ -41,6 +44,7 @@ export const downloadClientEventSchema = z.discriminatedUnion('topic', [
   z.object({ topic: z.literal(DownloadClientTopic.Cancel), payload: cancelPayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Suspend), payload: suspendPayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Resume), payload: resumePayloadSchema }),
+  z.object({ topic: z.literal(DownloadClientTopic.Retry), payload: retryPayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Remove), payload: removePayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Clear), payload: clearPayloadSchema }),
   z.object({ topic: z.literal(DownloadClientTopic.Update), payload: updatePayloadSchema }),
@@ -98,6 +102,8 @@ const progressPayloadSchema = z.object({
   speed: z.number(),
   eta: z.number().nullable(),
   downloaded: z.number(),
+  error: downloadingInfosSchema.shape.error.optional(),
+  retryAt: downloadingInfosSchema.shape.retryAt,
   metadata: metadataField,
 });
 const suspendedPayloadSchema = downloadingInfosSchema.pick({

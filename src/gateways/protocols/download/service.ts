@@ -70,6 +70,13 @@ export class DownloadGateway extends Gateway<DownloadClientEvent> implements OnM
         }
         return resumed;
       },
+      [DownloadClientTopic.Retry]: async (_client, payload) => {
+        const retried = await this.engine.retry(payload.id);
+        if (!retried) {
+          throw new Error(`Download ${payload.id} is unknown, has not failed or its link was registered again`);
+        }
+        return retried;
+      },
       [DownloadClientTopic.Prioritize]: (_client, payload) => {
         const updated = this.engine.setPriority(payload.id, payload.priority);
         if (!updated) {

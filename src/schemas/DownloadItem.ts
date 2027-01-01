@@ -44,6 +44,8 @@ export const downloadingInfosSchema = z.object({
   checksum: z.string().nullable().optional(),
   paused: z.boolean().optional(),
   priority: z.boolean().optional(),
+  /** When the next automatic retry happens; `error` then holds what failed. */
+  retryAt: z.coerce.date().nullable().optional(),
   createdAt: z.coerce.date(),
   downloadedAt: z.coerce.date().nullable(),
   completedAt: z.coerce.date().nullable(),

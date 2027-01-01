@@ -7,6 +7,7 @@ A small download manager for file hosts. Give it a URL, it resolves the real fil
 - **Host plugins** — resolve a URL into a file name, size and stream. Built-in: `one-fichier` (1fichier API), `fetchr-push` (bytes streamed back over the WebSocket from a push client). External plugins load from an npm package name.
 - **Archive plugins** — detect by header and extract after download. Built-in: `zip`, `rar`.
 - **Resumable downloads** — writes to `<file>.part`, the partial file being the only checkpoint; resumes with `Range` / `If-Range` and checks a 1 MiB overlap before appending.
+- **Retries** — network errors, 5xx answers, truncated streams and waits asked by the host are retried up to 6 times over about 20 minutes, freeing the slot meanwhile; going further resets the count. Anything that still failed can be retried by hand.
 - **Persistent state** — the registry survives restarts (`<DOWNLOADS_PATH>/.fetchr-state.json`); unfinished items are resumed at boot.
 - **Scheduling** — at most `MAX_CONCURRENT_DOWNLOADS` in flight; the one with the least left to download goes first. Items can be suspended, resumed, or given a priority that takes a running slot at once.
 - **Dedup** — registering a URL already known and not failed returns the existing item.
@@ -17,7 +18,7 @@ Lifecycle: `queued → resolving → (suspended) → downloading → (extracting
 
 Every call needs the API key: header `x-api-key`, or `?apiKey=` on the WebSocket URL (browsers cannot set upgrade headers).
 
-**WebSocket** on `/` — the main interface: subscribe to `download::*` events and snapshots, send `download::register | cancel | suspend | resume | prioritize | update | remove | clear`, get an `ack` when a `requestId` is supplied. Full reference: [`docs/WS_PROTOCOL.md`](docs/WS_PROTOCOL.md).
+**WebSocket** on `/` — the main interface: subscribe to `download::*` events and snapshots, send `download::register | cancel | suspend | resume | retry | prioritize | update | remove | clear`, get an `ack` when a `requestId` is supplied. Full reference: [`docs/WS_PROTOCOL.md`](docs/WS_PROTOCOL.md).
 
 **HTTP**
 
@@ -28,6 +29,7 @@ Every call needs the API key: header `x-api-key`, or `?apiKey=` on the WebSocket
 | `GET /downloads`, `GET /downloads/:id` | List / get |
 | `PATCH /downloads/:id/metadata` | Replace metadata of a non-completed item |
 | `POST /downloads/:id/suspend`, `POST /downloads/:id/resume` | Pause / resume |
+| `POST /downloads/:id/retry` | Retry a failed download, or skip the wait before an automatic retry |
 | `DELETE /downloads/:id` | Cancel (in flight) or remove (finished) |
 | `DELETE /downloads/completed` | Clear finished items |
 | `GET /plugins` | Loaded host plugins (`name`, `urlPattern`) and archive plugins |

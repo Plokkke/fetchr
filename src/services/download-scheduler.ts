@@ -3,7 +3,7 @@ import { DownloadingInfos, DownloadStatus } from '@/schemas/DownloadItem';
 const RUNNING_STATUSES = [DownloadStatus.Downloading, DownloadStatus.Extracting];
 
 export type Schedulable = {
-  infos: Pick<DownloadingInfos, 'status' | 'size' | 'downloaded' | 'paused' | 'priority'>;
+  infos: Pick<DownloadingInfos, 'status' | 'size' | 'downloaded' | 'paused' | 'priority' | 'retryAt'>;
   resolved?: { resumable?: boolean };
 };
 
@@ -24,7 +24,9 @@ export type NextMove<T> = { start: T; preempt?: T };
  * that a priority one takes the slot of the non-priority one with the most left.
  */
 export function nextMove<T extends Schedulable>(items: T[], maxConcurrent: number): NextMove<T> | undefined {
-  const [start] = items.filter((i) => i.infos.status === DownloadStatus.Suspended && !i.infos.paused).sort(byUrgency);
+  const [start] = items
+    .filter((i) => i.infos.status === DownloadStatus.Suspended && !i.infos.paused && !i.infos.retryAt)
+    .sort(byUrgency);
   if (!start) {
     return undefined;
   }

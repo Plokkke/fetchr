@@ -39,7 +39,7 @@ Binary frames use a type-prefix byte. See [§ Upload binary](#upload-binary-fram
 | Scope | Role | Subscribable | Client uplink |
 |---|---|---|---|
 | *(global)* | Transport | — | `subscribe`, `unsubscribe` |
-| `download` | Download lifecycle | yes | `register`, `cancel`, `suspend`, `resume`, `remove`, `clear`, `update`, `prioritize` |
+| `download` | Download lifecycle | yes | `register`, `cancel`, `suspend`, `resume`, `retry`, `remove`, `clear`, `update`, `prioritize` |
 | `settings` | Server capabilities | yes (snapshot only) | — |
 | `upload` | Binary data-plane for `fetchr-push://…` URLs | no (unicast) | `error` (+ binary chunks) |
 
@@ -119,13 +119,25 @@ When a slot frees up, the next item is a priority one if any, then the one with 
 
 `suspend` pauses a Queued / Resolving / Suspended / Downloading item: its stream is closed, the partial file stays on disk and the item is skipped by the scheduler until `resume`. Extracting items cannot be paused. Broadcasts `download::suspended` (with `paused: true` in the snapshot). `resume` clears the pause and broadcasts `download::resumed`; the download then continues from the partial file (see *Resumable downloads*). Both answer their `ack` with the `DownloadingInfos`, or an error when the item is unknown or not in a suitable state. Also exposed as `POST /downloads/:id/suspend` and `POST /downloads/:id/resume`.
 
+### Uplink — `retry`
+
+```json
+{ "topic": "download::retry", "payload": { "id": "<downloadId>" } }
+```
+
+Puts a Failed item back in the queue; it resumes from its partial file (see *Resumable downloads*). On an item waiting for an automatic retry, skips the wait. Broadcasts `download::resumed` for a Failed item, then `download::progress`. The `ack` carries the `DownloadingInfos`, or an error when the item is unknown, has not failed, or when its link was registered again since. Also exposed as `POST /downloads/:id/retry`.
+
+#### Automatic retries
+
+A transient error (connection error or timeout, HTTP 408 / 425 / 429 / 5xx, stream cut short, wait asked by the host) does not fail the item: it goes back to Suspended (Queued when the link could not be resolved), frees its slot and carries `retryAt` and `error`. It is tried again after 5 s, 15 s, 45 s, 2 min 15, 6 min 45 then 10 min (longer when the host asks for it), and marked Failed when the last one fails. Going further than any previous attempt resets the count. Other errors (file not found, access refused, disk, extraction) fail at once, as do sources that cannot be reopened (`fetchr-push`).
+
 ### Uplink — `remove`
 
 ```json
 { "topic": "download::remove", "payload": { "id": "<downloadId>" } }
 ```
 
-Removes a finished (Completed / Failed) item from the registry. Broadcasts `download::removed`.
+Removes a finished (Completed / Failed) item from the registry. The partial file of a Failed item is deleted, unless the same link was registered again. Broadcasts `download::removed`.
 
 ### Uplink — `update`
 
@@ -150,9 +162,9 @@ Every event below carries the item's `metadata` (absent when none was set), so a
 | Topic | Payload shape | When |
 |---|---|---|
 | `download::registered` | `DownloadingInfos` | After `engine.download()` creates the item |
-| `download::progress` | `{ id, status, fileName, progress, speed, eta, downloaded, metadata }` | Throttled every 500 ms during Resolving/Downloading/Extracting |
+| `download::progress` | `{ id, status, fileName, progress, speed, eta, downloaded, error, retryAt, metadata }` | Throttled every 500 ms during Resolving/Downloading/Extracting |
 | `download::suspended` | `{ id, status, fileName, size, metadata }` | Status → Suspended: waiting for a slot after resolve, or paused by `suspend` |
-| `download::resumed` | `{ id, status, fileName, size, metadata }` | User `resume` verb on a paused item |
+| `download::resumed` | `{ id, status, fileName, size, metadata }` | User `resume` verb on a paused item, or `retry` verb on a failed one |
 | `download::completed` | `{ id, fileName, filePaths, size, source, metadata, downloadedAt, completedAt }` | Status → Completed |
 | `download::failed` | `{ id, fileName, error, source, metadata }` | Status → Failed |
 | `download::canceled` | `{ id, metadata }` | User `cancel` verb succeeded |
@@ -300,4 +312,4 @@ Whenever a stream is (re)opened and a partial exists, the engine:
 2. requires a `206` starting exactly there — a `200` (host ignored the range, or the file changed) restarts from 0;
 3. compares the bytes received with the local tail before appending anything. A mismatch (a corrupted tail, another file) discards the partial and restarts from 0.
 
-The same check runs on a leftover complete file, on a paused item resumed by the user, and on every non-terminal item found in the state file at startup (up to 3 restarts in a row without receiving new bytes; only restarts that interrupt a transfer or an extraction count, not those of paused or waiting items). A download that ends short of its announced size is marked Failed and keeps its `.part` so re-registering the URL resumes it. `DownloadingInfos` exposes `etag`, `checksum` (when the host advertises one) and `paused`.
+The same check runs on a leftover complete file, on a paused item resumed by the user, and on every non-terminal item found in the state file at startup (up to 3 restarts in a row without receiving new bytes; only restarts that interrupt a transfer or an extraction count, not those of paused or waiting items). A download that ends short of its announced size is retried, then marked Failed; its `.part` is kept so `retry`, or registering the URL again, resumes it. `DownloadingInfos` exposes `etag`, `checksum` (when the host advertises one), `paused` and `retryAt`.
