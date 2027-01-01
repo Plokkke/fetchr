@@ -1,3 +1,5 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
+
 import { NestFactory } from '@nestjs/core';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { WinstonModule } from 'nest-winston';
@@ -9,7 +11,14 @@ import { LoggingInterceptor } from '@/interceptors/logging';
 import { logger } from '@/services/logger';
 import { StateStore } from '@/services/state-store';
 
+/**
+ * Node gives an IPv4 address 500 ms before moving on to IPv6, which a container often lacks: with
+ * the line filled by downloads, a slow handshake was reported as a connect timeout.
+ */
+const CONNECT_ATTEMPT_TIMEOUT_MS = 8_000;
+
 (async () => {
+  setDefaultAutoSelectFamilyAttemptTimeout(CONNECT_ATTEMPT_TIMEOUT_MS);
   const env = loadEnv();
 
   const app = await NestFactory.create(configureAppModule(env), {

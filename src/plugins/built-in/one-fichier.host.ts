@@ -5,6 +5,7 @@ import { FileInfo, HostPlugin, OpenedStream, OpenOptions, ResolvedSource } from 
 import { HttpError, httpFetch } from '@/plugins/http-client';
 import { headerEtag, IDENTITY_ENCODING, openHttpStream } from '@/plugins/http-range';
 import { DownloadItem } from '@/schemas/DownloadItem';
+import { isTransient } from '@/services/download-retry';
 
 export const oneFichierConfigSchema = z.object({
   host: z.string().trim().min(1),
@@ -204,6 +205,10 @@ export class OneFichierHostPlugin implements HostPlugin {
         }
         this.logger.warn(`API file/info: no filename in response`);
       } catch (error) {
+        // The page may name the file after its link or round its size: better to try again later.
+        if (isTransient(error)) {
+          throw error;
+        }
         this.logger.warn(
           `API file/info failed, falling back to page: ${error instanceof Error ? error.message : error}`,
         );

@@ -86,6 +86,14 @@ describe('OneFichierHostPlugin', () => {
       await expect(resolved.open({ from: 0 })).rejects.toThrow('Quota exceeded');
     });
 
+    it('reports a network error instead of guessing the file from the share page', async () => {
+      const cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      const fetched = mockFetch(new TypeError('fetch failed', { cause }));
+
+      await expect(plugin.resolve({ url: SHARE_URL })).rejects.toThrow('Connect Timeout Error');
+      expect(fetched).toHaveBeenCalledTimes(1);
+    });
+
     it('falls back to the share page when the API gives no filename', async () => {
       mockFetch(json({}), page('<td style="font-weight:bold">Movie.mkv</td><td style="font-style:italic">1.5 GB</td>'));
 
